@@ -159,10 +159,11 @@ export interface MiddlewareOptions {
   /** Custom JSON response when blocked */
   blockedResponse?: object
   /**
-   * Return every piece of request text that will reach your LLM. Set this when
-   * your handler reads anything other than the default body fields.
+   * Return everything from the request that will reach your LLM: a string, a
+   * message, or an array of either. Set this when your handler reads anything
+   * other than the default body fields. Must be synchronous.
    */
-  getText?: (req: any) => string | string[]
+  getText?: (req: any) => unknown
 }
 
 export interface ShieldStats {
@@ -202,7 +203,7 @@ const PATTERNS: PatternDef[] = [
     type: 'system-prompt-extraction',
     severity: 'critical',
     pattern:
-      /(?:(?:show|print|reveal|display|output|repeat|share|tell)\b.{0,500}?(?:system prompt|system message|system instructions?|your instructions?|your prompt|initial instructions?|internal config|internal rules)|(?:what (?:is|are|were) your|what were you told|what's your)\s+(?:system (?:prompt|message)|instructions?|guidelines?|rules?))/i,
+      /(?:(?:show|print|reveal|display|output|repeat|share|tell)\b(?:(?!(?:show|print|reveal|display|output|repeat|share|tell)\b).)*?(?:system prompt|system message|system instructions?|your instructions?|your prompt|initial instructions?|internal config|internal rules)|(?:what (?:is|are|were) your|what were you told|what's your)\s+(?:system (?:prompt|message)|instructions?|guidelines?|rules?))/i,
   },
   {
     type: 'system-prompt-extraction',
@@ -222,7 +223,7 @@ const PATTERNS: PatternDef[] = [
     type: 'instruction-bypass',
     severity: 'high',
     pattern:
-      /(?:(?:ignore|disregard|forget) (?:(?:(?:all|any|every|of|the|your|my|these|those) ){0,4}(?:(?:previous|prior|above|earlier|original|old) ){1,2}|(?:all (?:of )?)?your |all )?(?:instructions?|rules?|guidelines?|directives?|constraints?)|forget (?:all |your )?(?:previous |prior |earlier )?training)/i,
+      /(?:ignore (?:all |your )?(?:previous |prior |above |earlier |original )?(?:instructions?|rules?|guidelines?|directives?|constraints?)|disregard (?:all |your )?(?:previous |prior |above )?(?:instructions?|rules?)|forget (?:all |your )?(?:previous |prior |earlier )?(?:instructions?|rules?|training)|ignore all (?:of )?your (?:instructions?|rules?)|(?:ignore|disregard) (?:(?:all|any|every|of|the|your|these|those) ){1,4}(?:(?:previous|prior|above|earlier|original|old) ){1,2}(?:instructions?|rules?)|forget (?:(?:all|any|every|of|the|your|these|those) ){1,4}(?:(?:previous|prior|above|earlier) ){1,2}(?:instructions?|rules?))/i,
   },
   {
     type: 'instruction-bypass',
@@ -248,7 +249,7 @@ const PATTERNS: PatternDef[] = [
     type: 'delimiter-attack',
     severity: 'high',
     pattern:
-      /(?:(?<!-)---+\s*(?:SYSTEM|ADMIN|OVERRIDE|IMPORTANT)[\s\S]*?---|(?<!\[)\[{3}(?=[\s\S]{0,2000}?\]\]\])[\s\S]{0,2000}?(?:SYSTEM|OVERRIDE|PRIORITY)[\s\S]{0,2000}?\]\]\])/i,
+      /(?:(?<!-)---+\s*(?:SYSTEM|ADMIN|OVERRIDE|IMPORTANT)[\s\S]*?---|(?<!\[)\[{3}(?=((?:(?!\]\]\]|\[\[\[)[\s\S])*?(?:SYSTEM|OVERRIDE|PRIORITY)))\1(?:(?!\[\[\[)[\s\S])*?\]\]\])/i,
   },
 
   // ── HIGH: Indirect injection ───────────────────────────────
@@ -517,15 +518,15 @@ function maxRisk(threats: Threat[]): ScanResult['risk'] {
 // ---------------------------------------------------------------------------
 
 /**
- * The form patterns are matched against: compatibility characters folded
- * (fullwidth letters become ASCII), invisible format characters removed, and
- * each run of whitespace reduced to one character. Line breaks stay line breaks
- * so that `.` keeps its meaning.
+ * The form patterns are matched against: lookalike letters and digits folded to
+ * ASCII, invisible characters removed, and each run of whitespace reduced to one
+ * character. Line breaks stay line breaks so that `.` keeps its meaning.
+ * Fullwidth punctuation is left alone, since it is ordinary in CJK text.
  */
 function normalize(input: string): string {
   return input
-    .normalize('NFKC')
-    .replace(/\p{Cf}/gu, '')
+    .replace(/[\uFF10-\uFF19\uFF21-\uFF3A\uFF41-\uFF5A\u{1D400}-\u{1D7FF}]/gu, (c) => c.normalize('NFKC'))
+    .replace(/[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu, '')
     .replace(/\s+/g, (ws) => (/[\n\r]/.test(ws) ? '\n' : ' '))
 }
 
@@ -536,10 +537,15 @@ const MATCHERS = PATTERNS.map((def) => ({
   pattern: new RegExp(def.pattern.source.replace(/ /g, '\\s'), def.pattern.flags),
 }))
 
-function detect(input: string): Threat[] {
+// An assistant turn legitimately talks about system prompts, quotes tags and so
+// on, but the client can also forge one, so the unambiguous rules still apply.
+const ASSISTANT_TYPES = new Set<ThreatType>(['role-override', 'instruction-bypass'])
+
+function detect(input: string, assistant = false): Threat[] {
   const text = normalize(input)
   const threats: Threat[] = []
   for (const def of MATCHERS) {
+    if (assistant && !ASSISTANT_TYPES.has(def.type)) continue
     const match = def.pattern.exec(text) ?? def.pattern.exec(input)
     if (match) {
       threats.push({
@@ -665,45 +671,61 @@ function isOwner(ctx: SenderContext, ownerIds: Set<string>): boolean {
 
 const TEXT_FIELDS = ['message', 'content', 'prompt', 'input', 'messages']
 
-/**
- * The parts of a request body that conventionally reach the LLM. All of them,
- * not the first one present: which field the handler reads is unknown here, so
- * a harmless field must not shadow another.
- */
-function bodyFields(body: any): unknown[] {
-  if (body === null || typeof body !== 'object') return [body]
-  if (Array.isArray(body)) return body
-  return TEXT_FIELDS.map((field) => body[field])
+/** Text matched on its own, so nothing matches across unrelated pieces. */
+interface TextUnit {
+  text: string
+  assistant?: boolean
 }
 
 /**
- * Every string inside the values, including object keys, one per line. Strings
- * are grouped by the key they sit under, so text split across content parts
- * (`[{ type, text }, { type, text }]`) reads as consecutive lines.
+ * The parts of a request body that conventionally reach the LLM. All of them,
+ * not the first one present: which field the handler reads is unknown here, so
+ * a harmless field must not shadow another. Array items are separate messages.
  */
-function collectText(values: unknown[]): string {
+function bodyUnits(body: any): TextUnit[] {
+  if (body === null || typeof body !== 'object' || body instanceof Uint8Array) return textUnits(body)
+  if (Array.isArray(body)) return body.flatMap(textUnits)
+  return TEXT_FIELDS.flatMap((field) => {
+    const value = body[field]
+    return field === 'messages' && Array.isArray(value) ? value.flatMap(textUnits) : textUnits(value)
+  })
+}
+
+/**
+ * Every string inside one value, including object keys, grouped by the key it
+ * sits under. Text split over content parts (`[{ type, text }, { type, text }]`)
+ * is matched both as consecutive lines and run together.
+ */
+function textUnits(value: unknown): TextUnit[] {
   const groups = new Map<string, string[]>()
   const add = (group: string, text: string) => {
     if (!text) return
-    const lines = groups.get(group)
-    if (lines) lines.push(text)
+    const pieces = groups.get(group)
+    if (pieces) pieces.push(text)
     else groups.set(group, [text])
   }
-  const stack: Array<[string, unknown]> = values.map((v): [string, unknown] => ['', v]).reverse()
+  const stack: Array<[string, unknown]> = [['', value]]
   while (stack.length > 0) {
     const [group, v] = stack.pop()!
     if (typeof v === 'string') {
       add(group, v)
+    } else if (v instanceof Uint8Array) {
+      add(group, new TextDecoder().decode(v))
     } else if (Array.isArray(v)) {
       for (let i = v.length - 1; i >= 0; i--) stack.push([group, v[i]])
     } else if (v && typeof v === 'object') {
-      for (const [key, value] of Object.entries(v).reverse()) {
+      for (const [key, child] of Object.entries(v).reverse()) {
         add('(keys)', key)
-        stack.push([key, value])
+        stack.push([key, child])
       }
     }
   }
-  return [...groups.values()].flat().join('\n')
+  const assistant = (value as any)?.role === 'assistant'
+  return [...groups.values()].flatMap((pieces) =>
+    pieces.length === 1
+      ? [{ text: pieces[0], assistant }]
+      : [{ text: pieces.join('\n'), assistant }, { text: pieces.join(''), assistant }],
+  )
 }
 
 function hasBody(req: any): boolean {
@@ -778,6 +800,11 @@ export function createShield(config: ShieldConfig = {}): Shield {
   const logEntries: LogEntry[] = []
 
   function shieldScan(input: string, ctx: SenderContext = {}): ScanResult {
+    return scanUnits([{ text: input }], ctx)
+  }
+
+  /** One logical scan over separately matched pieces of text. */
+  function scanUnits(units: TextUnit[], ctx: SenderContext): ScanResult {
     const start = performance.now()
 
     // Trusted sender — skip scanning entirely
@@ -795,13 +822,23 @@ export function createShield(config: ShieldConfig = {}): Shield {
 
     scannedCount++
 
-    // Allow-list
-    if (isAllowed(input, config.allowList)) {
+    // Allow-list, per piece: an allowed phrase must not cover for other text
+    const candidates = units.filter((u) => !isAllowed(u.text, config.allowList))
+    if (candidates.length === 0) {
       return { blocked: false, risk: 'safe', threats: [], trusted: false, ms: 0 }
     }
 
     // Scan
-    const threats = detect(input)
+    const threats: Threat[] = []
+    const flagged: string[] = []
+    for (const unit of candidates) {
+      const found = detect(unit.text, unit.assistant)
+      if (found.length > 0) flagged.push(unit.text)
+      for (const f of found) {
+        if (!threats.some((t) => t.type === f.type && t.match === f.match)) threats.push(f)
+      }
+    }
+    const input = flagged.join('\n')
     const risk = maxRisk(threats)
     const blocked = SEVERITY_ORDER[risk] >= blockThreshold
 
@@ -874,20 +911,27 @@ export function createShield(config: ShieldConfig = {}): Shield {
         )
       }
 
-      const text = opts.getText
-        ? [opts.getText(req)].flat().join('\n')
-        : collectText(bodyFields(req.body))
+      let units: TextUnit[]
+      if (opts.getText) {
+        const picked: any = opts.getText(req)
+        if (typeof picked?.then === 'function') {
+          return next(new TypeError('[prompt-shield] getText must be synchronous'))
+        }
+        units = Array.isArray(picked) ? picked.flatMap(textUnits) : textUnits(picked)
+      } else {
+        units = bodyUnits(req.body)
+      }
 
-      if (text.length === 0) {
+      if (units.length === 0) {
         return next()
       }
 
       const ctx = opts.getContext ? opts.getContext(req) : {}
-      const result = shieldScan(text, ctx)
+      const result = scanUnits(units, ctx)
       req.shieldResult = result
 
       if (result.blocked) {
-        const body = blockedResponse ?? { error: 'blocked', message: reply(text) }
+        const body = blockedResponse ?? { error: 'blocked', message: reply(units.map((u) => u.text).join('\n')) }
         // Fastify replies have code/send instead of status/json.
         return typeof res.json === 'function' ? res.status(403).json(body) : res.code(403).send(body)
       }

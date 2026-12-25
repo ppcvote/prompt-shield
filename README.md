@@ -160,13 +160,15 @@ app.post('/chat', shield.middleware({
 })
 ```
 
-Mount it after the body parser. It scans all text in the `message`, `content`, `prompt`, `input` and `messages` fields, including nested values and every message in the history regardless of role, because the whole body is controlled by the client. Other fields are not scanned.
+Mount it after the body parser.
 
-If your handler reads a different field, or your client sends trusted text such as a system prompt that quotes attack phrases, say exactly what to scan:
+> **Changed in 1.3.0: the middleware scans more, so some requests that used to pass now get a 403.** It used to read one field and only the last message. It now scans all text in the `message`, `content`, `prompt`, `input` and `messages` fields, including nested values and the whole message history. A user message that matches keeps blocking the conversation for as long as your client sends it back, and a system prompt sent by the client is scanned too. Assistant messages are checked only for role override and instruction bypass. Other fields are not scanned.
+
+If your handler reads a different field, or you want to choose what is scanned, return it from `getText`. Return the values as they are; do not `JSON.stringify` them, because escaping hides line breaks from the patterns.
 
 ```typescript
 shield.middleware({
-  getText: (req) => req.body.messages.filter((m) => m.role === 'user').map((m) => JSON.stringify(m.content)),
+  getText: (req) => req.body.messages.filter((m) => m.role === 'user').map((m) => m.content),
 })
 ```
 
@@ -257,7 +259,7 @@ Scan multiple inputs at once.
 - **< 1ms** per scan (measured across 1,000 iterations)
 - **Zero dependencies** — no ML models, no API calls, no network
 - **Deterministic** — same input always produces same result
-- **24 regex patterns** covering 8 attack categories
+- **45 regex patterns** covering 8 attack categories
 
 ## Limitations
 
