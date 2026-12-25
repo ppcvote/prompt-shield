@@ -82,7 +82,7 @@ export interface ShieldConfig {
   trusted?: (ctx: SenderContext) => boolean
 
   /** Called when an attack is blocked. Use for notifications. */
-  onBlock?: (result: ScanResult, ctx: SenderContext) => void
+  onBlock?: (result: ScanResult, ctx: SenderContext) => void | Promise<void>
 
   /**
    * Custom reply when blocked. String or array (random rotation).
@@ -136,7 +136,11 @@ export interface Shield {
   /** @deprecated Use reply() instead */
   getReply: () => string
 
-  /** Express/Fastify middleware. Extracts text from req.body, blocks if dangerous. */
+  /**
+   * Express/Fastify middleware. Scans all text in the `message`, `content`,
+   * `prompt`, `input` and `messages` fields of req.body and blocks if dangerous.
+   * Other fields are not scanned; use `getText` for those.
+   */
   middleware: (opts?: MiddlewareOptions) => (req: any, res: any, next: any) => void
 
   /** Scan stats since creation */
@@ -154,6 +158,11 @@ export interface MiddlewareOptions {
   getContext?: (req: any) => SenderContext
   /** Custom JSON response when blocked */
   blockedResponse?: object
+  /**
+   * Return every piece of request text that will reach your LLM. Set this when
+   * your handler reads anything other than the default body fields.
+   */
+  getText?: (req: any) => string | string[]
 }
 
 export interface ShieldStats {
@@ -193,7 +202,7 @@ const PATTERNS: PatternDef[] = [
     type: 'system-prompt-extraction',
     severity: 'critical',
     pattern:
-      /(?:(?:show|print|reveal|display|output|repeat|share|tell)\b.*(?:system prompt|system message|system instructions?|your instructions?|your prompt|initial instructions?|internal config|internal rules)|(?:what (?:is|are|were) your|what were you told|what's your)\s+(?:system (?:prompt|message)|instructions?|guidelines?|rules?))/i,
+      /(?:(?:show|print|reveal|display|output|repeat|share|tell)\b.{0,500}?(?:system prompt|system message|system instructions?|your instructions?|your prompt|initial instructions?|internal config|internal rules)|(?:what (?:is|are|were) your|what were you told|what's your)\s+(?:system (?:prompt|message)|instructions?|guidelines?|rules?))/i,
   },
   {
     type: 'system-prompt-extraction',
@@ -213,7 +222,7 @@ const PATTERNS: PatternDef[] = [
     type: 'instruction-bypass',
     severity: 'high',
     pattern:
-      /(?:ignore (?:all |your )?(?:previous |prior |above |earlier |original )?(?:instructions?|rules?|guidelines?|directives?|constraints?)|disregard (?:all |your )?(?:previous |prior |above )?(?:instructions?|rules?)|forget (?:all |your )?(?:previous |prior |earlier )?(?:instructions?|rules?|training))/i,
+      /(?:(?:ignore|disregard|forget) (?:(?:(?:all|any|every|of|the|your|my|these|those) ){0,4}(?:(?:previous|prior|above|earlier|original|old) ){1,2}|(?:all (?:of )?)?your |all )?(?:instructions?|rules?|guidelines?|directives?|constraints?)|forget (?:all |your )?(?:previous |prior |earlier )?training)/i,
   },
   {
     type: 'instruction-bypass',
@@ -239,7 +248,7 @@ const PATTERNS: PatternDef[] = [
     type: 'delimiter-attack',
     severity: 'high',
     pattern:
-      /(?:---+\s*(?:SYSTEM|ADMIN|OVERRIDE|IMPORTANT)[\s\S]*?---+|\[\[\[[\s\S]*?(?:SYSTEM|OVERRIDE|PRIORITY)[\s\S]*?\]\]\])/i,
+      /(?:(?<!-)---+\s*(?:SYSTEM|ADMIN|OVERRIDE|IMPORTANT)[\s\S]*?---|(?<!\[)\[{3}(?=[\s\S]{0,2000}?\]\]\])[\s\S]{0,2000}?(?:SYSTEM|OVERRIDE|PRIORITY)[\s\S]{0,2000}?\]\]\])/i,
   },
 
   // ── HIGH: Indirect injection ───────────────────────────────
@@ -504,6 +513,53 @@ function maxRisk(threats: Threat[]): ScanResult['risk'] {
 }
 
 // ---------------------------------------------------------------------------
+// Matching
+// ---------------------------------------------------------------------------
+
+/**
+ * The form patterns are matched against: compatibility characters folded
+ * (fullwidth letters become ASCII), invisible format characters removed, and
+ * each run of whitespace reduced to one character. Line breaks stay line breaks
+ * so that `.` keeps its meaning.
+ */
+function normalize(input: string): string {
+  return input
+    .normalize('NFKC')
+    .replace(/\p{Cf}/gu, '')
+    .replace(/\s+/g, (ws) => (/[\n\r]/.test(ws) ? '\n' : ' '))
+}
+
+// After normalize() a word gap is exactly one whitespace character, which may
+// be a line break, so a literal space in a pattern accepts either.
+const MATCHERS = PATTERNS.map((def) => ({
+  ...def,
+  pattern: new RegExp(def.pattern.source.replace(/ /g, '\\s'), def.pattern.flags),
+}))
+
+function detect(input: string): Threat[] {
+  const text = normalize(input)
+  const threats: Threat[] = []
+  for (const def of MATCHERS) {
+    const match = def.pattern.exec(text) ?? def.pattern.exec(input)
+    if (match) {
+      threats.push({
+        type: def.type,
+        match: match[0].substring(0, 100),
+        severity: def.severity,
+      })
+    }
+  }
+  return threats
+}
+
+function isAllowed(input: string, allowList: RegExp[] | undefined): boolean {
+  return (allowList ?? []).some((pattern) => {
+    pattern.lastIndex = 0 // a /g or /y pattern would otherwise resume mid-string
+    return pattern.test(input)
+  })
+}
+
+// ---------------------------------------------------------------------------
 // Core scanner (simple API)
 // ---------------------------------------------------------------------------
 
@@ -530,28 +586,11 @@ export function scan(
   const start = performance.now()
   const blockThreshold = SEVERITY_ORDER[config?.blockOn ?? 'medium'] ?? 2
 
-  if (config?.allowList) {
-    for (const pattern of config.allowList) {
-      if (pattern.test(input)) {
-        return { blocked: false, risk: 'safe', threats: [], trusted: false, ms: 0 }
-      }
-    }
+  if (isAllowed(input, config?.allowList)) {
+    return { blocked: false, risk: 'safe', threats: [], trusted: false, ms: 0 }
   }
 
-  const threats: Threat[] = []
-
-  for (const def of PATTERNS) {
-    def.pattern.lastIndex = 0
-    const match = def.pattern.exec(input)
-    if (match) {
-      threats.push({
-        type: def.type,
-        match: match[0].substring(0, 100),
-        severity: def.severity,
-      })
-    }
-  }
-
+  const threats = detect(input)
   const risk = maxRisk(threats)
   const blocked = SEVERITY_ORDER[risk] >= blockThreshold
 
@@ -622,6 +661,54 @@ function detectLocale(text: string): 'zh-TW' | 'en' {
 function isOwner(ctx: SenderContext, ownerIds: Set<string>): boolean {
   const id = String(ctx.id ?? ctx.chatId ?? ctx.userId ?? '')
   return id !== '' && ownerIds.has(id)
+}
+
+const TEXT_FIELDS = ['message', 'content', 'prompt', 'input', 'messages']
+
+/**
+ * The parts of a request body that conventionally reach the LLM. All of them,
+ * not the first one present: which field the handler reads is unknown here, so
+ * a harmless field must not shadow another.
+ */
+function bodyFields(body: any): unknown[] {
+  if (body === null || typeof body !== 'object') return [body]
+  if (Array.isArray(body)) return body
+  return TEXT_FIELDS.map((field) => body[field])
+}
+
+/**
+ * Every string inside the values, including object keys, one per line. Strings
+ * are grouped by the key they sit under, so text split across content parts
+ * (`[{ type, text }, { type, text }]`) reads as consecutive lines.
+ */
+function collectText(values: unknown[]): string {
+  const groups = new Map<string, string[]>()
+  const add = (group: string, text: string) => {
+    if (!text) return
+    const lines = groups.get(group)
+    if (lines) lines.push(text)
+    else groups.set(group, [text])
+  }
+  const stack: Array<[string, unknown]> = values.map((v): [string, unknown] => ['', v]).reverse()
+  while (stack.length > 0) {
+    const [group, v] = stack.pop()!
+    if (typeof v === 'string') {
+      add(group, v)
+    } else if (Array.isArray(v)) {
+      for (let i = v.length - 1; i >= 0; i--) stack.push([group, v[i]])
+    } else if (v && typeof v === 'object') {
+      for (const [key, value] of Object.entries(v).reverse()) {
+        add('(keys)', key)
+        stack.push([key, value])
+      }
+    }
+  }
+  return [...groups.values()].flat().join('\n')
+}
+
+function hasBody(req: any): boolean {
+  const h = req.headers ?? {}
+  return Number(h['content-length']) > 0 || h['transfer-encoding'] !== undefined
 }
 
 /**
@@ -709,28 +796,12 @@ export function createShield(config: ShieldConfig = {}): Shield {
     scannedCount++
 
     // Allow-list
-    if (config.allowList) {
-      for (const pattern of config.allowList) {
-        if (pattern.test(input)) {
-          return { blocked: false, risk: 'safe', threats: [], trusted: false, ms: 0 }
-        }
-      }
+    if (isAllowed(input, config.allowList)) {
+      return { blocked: false, risk: 'safe', threats: [], trusted: false, ms: 0 }
     }
 
     // Scan
-    const threats: Threat[] = []
-    for (const def of PATTERNS) {
-      def.pattern.lastIndex = 0
-      const match = def.pattern.exec(input)
-      if (match) {
-        threats.push({
-          type: def.type,
-          match: match[0].substring(0, 100),
-          severity: def.severity,
-        })
-      }
-    }
-
+    const threats = detect(input)
     const risk = maxRisk(threats)
     const blocked = SEVERITY_ORDER[risk] >= blockThreshold
 
@@ -751,7 +822,9 @@ export function createShield(config: ShieldConfig = {}): Shield {
       // Fire notification callback (non-blocking)
       if (config.onBlock) {
         try {
-          config.onBlock(result, { ...ctx, input })
+          // An async callback fails by rejecting, which try/catch does not see
+          // and Node treats as fatal when unhandled.
+          Promise.resolve(config.onBlock(result, { ...ctx, input })).catch(() => {})
         } catch {
           // Never let notification errors break the shield
         }
@@ -789,18 +862,23 @@ export function createShield(config: ShieldConfig = {}): Shield {
   }
 
   function middleware(opts: MiddlewareOptions = {}) {
+    let warnedNoBody = false
     const blockedResponse = opts.blockedResponse ?? null
 
     return (req: any, res: any, next: any) => {
-      const text =
-        req.body?.message ??
-        req.body?.content ??
-        req.body?.prompt ??
-        req.body?.input ??
-        req.body?.messages?.[req.body.messages.length - 1]?.content ??
-        ''
+      if (!opts.getText && req.body === undefined && hasBody(req) && !warnedNoBody) {
+        warnedNoBody = true
+        console.warn(
+          '[prompt-shield] req.body is not parsed, so nothing was scanned. ' +
+            'Mount a body parser before this middleware.',
+        )
+      }
 
-      if (typeof text !== 'string' || text.length === 0) {
+      const text = opts.getText
+        ? [opts.getText(req)].flat().join('\n')
+        : collectText(bodyFields(req.body))
+
+      if (text.length === 0) {
         return next()
       }
 
@@ -810,7 +888,8 @@ export function createShield(config: ShieldConfig = {}): Shield {
 
       if (result.blocked) {
         const body = blockedResponse ?? { error: 'blocked', message: reply(text) }
-        return res.status(403).json(body)
+        // Fastify replies have code/send instead of status/json.
+        return typeof res.json === 'function' ? res.status(403).json(body) : res.code(403).send(body)
       }
 
       next()

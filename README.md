@@ -120,7 +120,7 @@ const shield = createShield({
 })
 ```
 
-The `onBlock` callback is fire-and-forget — if it throws, shield continues working. Your protection never breaks because of a notification error.
+The `onBlock` callback is fire-and-forget — if it throws or its promise rejects, shield continues working. Your protection never breaks because of a notification error.
 
 ### Stats
 
@@ -155,10 +155,24 @@ app.post('/chat', shield.middleware({
     ip: req.ip,
   }),
 }), async (req, res) => {
-  // If we get here, input is safe
+  // If we get here, no known attack pattern was found
   res.json({ reply: await llm.chat(req.body.message) })
 })
 ```
+
+Mount it after the body parser. It scans all text in the `message`, `content`, `prompt`, `input` and `messages` fields, including nested values and every message in the history regardless of role, because the whole body is controlled by the client. Other fields are not scanned.
+
+If your handler reads a different field, or your client sends trusted text such as a system prompt that quotes attack phrases, say exactly what to scan:
+
+```typescript
+shield.middleware({
+  getText: (req) => req.body.messages.filter((m) => m.role === 'user').map((m) => JSON.stringify(m.content)),
+})
+```
+
+Only leave text out if your server ignores or replaces it. A client can label a message with any role.
+
+On Fastify, register it as a `preHandler` hook, where the body is already parsed: `fastify.addHook('preHandler', shield.middleware())`.
 
 ## 8 Attack Types Detected
 
